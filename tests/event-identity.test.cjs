@@ -319,3 +319,82 @@ test("Hack The Box legacy pair refreshes Nov 25, skips ambiguous rename, and co-
   await assert.rejects(writeEventRecords([event("444"), ht], dir), /Source metadata disagrees/);
   assert.deepEqual(await snapshot(dir), beforeFailure);
 });
+
+test("confirmed Meetup cancellations replace the Dec 25 record and remove the Jan 1 record", async (t) => {
+  const dir = await temp(t);
+  const source = "https://www.meetup.com/melbourne-sci-fi-live-action-role-play-larp-meetup-group/";
+  const group = "Xelseor Mission Protocol Sim Crew Meetups";
+  const title = "Melbourne Crew Night";
+  const listing = (id, date) => event(id, {
+    title,
+    meetup_name: group,
+    group_url: source,
+    url: `${source}events/${id}/`,
+    datetime: `${date}T18:00:00-05:00`,
+    endDatetime: `${date}T21:00:00-05:00`,
+  });
+  const old = listing("317621104", "2026-12-25");
+  const replacement = listing("317718006", "2026-12-25");
+  const jan = listing("317621110", "2027-01-01");
+  const protectedRecord = listing("317622150", "2026-12-18");
+  await writeEventRecords([old, jan, protectedRecord], dir);
+  const before = await snapshot(dir);
+  t.mock.method(global, "fetch", async (url) => {
+    const incoming = [old, replacement, jan].find((e) => e.url === url);
+    assert.ok(incoming);
+    const eventStatus = incoming === replacement ? "EventScheduled" : "EventCancelled";
+    const metadata = { url, startDate: incoming.datetime, eventStatus: `https://schema.org/${eventStatus}` };
+    return new Response(`<title>${title} | Meetup</title><script type="application/ld+json">${JSON.stringify(metadata)}</script>`);
+  });
+  const parsed = await Promise.all(
+    [old, replacement, jan].map((e) => extractEventData(e.url, source, group)),
+  );
+  assert.deepEqual(parsed.map((e) => !!e.isCancelled), [true, false, true]);
+  const { singles } = require("../dist/main").groupRecurringEvents(parsed);
+  assert.deepEqual(singles.map((e) => e.url), [replacement.url]);
+
+  assert.equal(await writeEventRecords(parsed, dir), 1);
+  const after = await snapshot(dir);
+  const folder = "xelseor-mission-protocol-sim-crew-meetups";
+  const pathFor = (date) => `${folder}/${date}-melbourne-crew-night.json`;
+  assert.equal(JSON.parse(after[pathFor("2026-12-25")]).sourceIdentity.id, "317718006");
+  assert.ok(!Object.hasOwn(after, pathFor("2027-01-01")));
+  assert.equal(after[pathFor("2026-12-18")], before[pathFor("2026-12-18")]);
+  await writeEventRecords([...parsed].reverse(), dir);
+  assert.deepEqual(await snapshot(dir), after);
+});
+
+test("ambiguous cancellation evidence does not authorize deletions", async (t) => {
+  const dir = await temp(t);
+  const active = event();
+  const cancelled = { ...active, isCancelled: true };
+  const meta = { url: active.url, startDate: active.datetime };
+  assert.equal(selectMeetupEvent([
+    meta, { ...meta, eventStatus: "http://schema.org/EventCancelled" },
+  ], active.url), null);
+  assert.equal(selectMeetupEvent([{
+    startDate: active.datetime, eventStatus: "EventCancelled",
+  }], active.url), null);
+
+  await writeEventRecords([active], dir);
+  const before = await snapshot(dir);
+  await assert.rejects(
+    writeEventRecords([active, cancelled], dir),
+    /Conflicting snapshots/,
+  );
+  assert.deepEqual(await snapshot(dir), before);
+});
+
+test("a cancellation does not guess which legacy duplicate to remove", async (t) => {
+  const dir = await temp(t);
+  const original = event();
+  await writeEventRecords([original], dir);
+  const record = await readFile(path.join(dir, "group/2026-11-18-monthly-meetup.json"));
+  await writeFile(path.join(dir, "group/legacy.json"), record);
+  const before = await snapshot(dir);
+  const warnings = [];
+  t.mock.method(console, "warn", (message) => warnings.push(message));
+  assert.equal(await writeEventRecords([{ ...original, isCancelled: true }], dir), 0);
+  assert.deepEqual(await snapshot(dir), before);
+  assert.match(warnings[0], /Ambiguous cancelled provider occurrence/);
+});

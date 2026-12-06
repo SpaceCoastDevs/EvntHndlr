@@ -83,7 +83,18 @@ export async function writeEventRecords(
   events: EventData[],
   eventsDirectory: string,
 ): Promise<number> {
-  const records = events.map(toEventRecord).filter((record): record is GeneratedEventRecord => record !== null);
+  // A confirmed cancellation reconciles an existing provider ID, but never claims a new path.
+  const cancelled = new Set<string>();
+  const records: GeneratedEventRecord[] = [];
+  for (const event of events) {
+    const record = toEventRecord(event);
+    if (!record) continue;
+    if (event.isCancelled && record.sourceIdentity.provider === "meetup") {
+      cancelled.add(sourceIdentityKey(record.sourceIdentity));
+    } else {
+      records.push(record);
+    }
+  }
   const byIdentity = new Map<string, GeneratedEventRecord>();
   const byPath = new Map<string, string>();
   const outputPath = (record: GeneratedEventRecord) =>
@@ -91,6 +102,7 @@ export async function writeEventRecords(
   // Preflight the entire batch before changing any files. Same title/date is not identity.
   for (const record of records) {
     const key = sourceIdentityKey(record.sourceIdentity);
+    if (cancelled.has(key)) throw new Error(`Conflicting snapshots for provider occurrence ${key}`);
     const previous = byIdentity.get(key);
     if (previous && JSON.stringify(previous) !== JSON.stringify(record)) {
       throw new Error(`Conflicting snapshots for provider occurrence ${key}`);
@@ -121,7 +133,7 @@ export async function writeEventRecords(
       try { identity = getSourceIdentity(existing.sourceUrl); } catch { /* Preserve manual records. */ }
       if (!identity) continue;
       const key = sourceIdentityKey(identity);
-      if (!byIdentity.has(key)) continue;
+      if (!byIdentity.has(key) && !cancelled.has(key)) continue;
       if (existing.sourceIdentity && sourceIdentityKey(existing.sourceIdentity) !== key) {
         throw new Error(`Source metadata disagrees with URL in ${relativePath}`);
       }
@@ -131,12 +143,21 @@ export async function writeEventRecords(
   await scan(eventsDirectory);
 
   const warnings: string[] = [];
+  const removals = new Set<string>();
+  for (const key of cancelled) {
+    const matches = existingByIdentity.get(key) || [];
+    if (matches.length === 1) {
+      removals.add(matches[0]);
+    } else if (matches.length > 1) {
+      warnings.push(`Ambiguous cancelled provider occurrence ${key}: ${matches.join(", ")}. Related files preserved for manual review.`);
+    }
+  }
   const plan: Array<{ relativePath: string; oldPath?: string; record: Record<string, any> }> = [];
   for (const [key, record] of byIdentity) {
     const matches = existingByIdentity.get(key) || [];
     const relativePath = outputPath(record);
-    // An occupied unrelated target remains an error, even for a legacy duplicate ID.
-    if (existingFiles.has(relativePath) && !matches.includes(relativePath)) {
+    // Only a confirmed cancellation can release a path owned by a different ID.
+    if (existingFiles.has(relativePath) && !matches.includes(relativePath) && !removals.has(relativePath)) {
       throw new Error(`Refusing to overwrite an unrelated event at ${relativePath}`);
     }
     let oldPath = matches[0];
@@ -149,9 +170,6 @@ export async function writeEventRecords(
       }
       oldPath = relativePath;
       warnings.push(`${detail}. Refreshing exact target ${relativePath} only; siblings preserved. Review source identities manually.`);
-    }
-    if (existingFiles.has(relativePath) && relativePath !== oldPath) {
-      throw new Error(`Refusing to overwrite an unrelated event at ${relativePath}`);
     }
     const existing = oldPath ? existingFiles.get(oldPath)! : {};
     plan.push({ relativePath, oldPath, record: {
@@ -166,8 +184,12 @@ export async function writeEventRecords(
     const outputFile = path.join(eventsDirectory, relativePath);
     await fs.mkdir(path.dirname(outputFile), { recursive: true });
     await fs.writeFile(outputFile, `${JSON.stringify(record, null, 2)}\n`, "utf8");
+    removals.delete(relativePath); // A live occurrence now occupies this path.
     // Remove only the unambiguously matched old path, and only after its replacement exists.
     if (oldPath && oldPath !== relativePath) await fs.unlink(path.join(eventsDirectory, oldPath));
+  }
+  for (const relativePath of removals) {
+    await fs.unlink(path.join(eventsDirectory, relativePath));
   }
   return plan.length;
 }

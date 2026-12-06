@@ -18,6 +18,7 @@ export interface EventData {
   datetime: string | null;
   endDatetime?: string | null;
   attendanceMode?: "inPerson" | "online" | "mixed";
+  isCancelled?: boolean;
   isRecurring: boolean;
   recurrenceDescription: string | null;
 }

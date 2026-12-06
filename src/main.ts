@@ -1,4 +1,4 @@
-import { getSourceIdentity, selectMeetupEvent } from "./event-identity";
+import { getSourceIdentity, isCancelledMeetupStatus, selectMeetupEvent } from "./event-identity";
 import * as cheerio from "cheerio";
 import TurndownService from "turndown";
 import {
@@ -996,6 +996,7 @@ async function extractEventData(
       datetime: eventDatetime,
       endDatetime: endDate,
       attendanceMode,
+      ...(isCancelledMeetupStatus(selectedEvent.eventStatus) ? { isCancelled: true } : {}),
       isRecurring,
       recurrenceDescription,
     };
@@ -1374,6 +1375,7 @@ function groupRecurringEvents(events: EventData[]): {
   const recurringMap = new Map<string, EventData[]>();
 
   for (const event of events) {
+    if (event.isCancelled) continue;
     if (event.isRecurring && event.recurrenceDescription) {
       // Key by title + group URL to group same recurring events
       const key = `${event.title}|||${event.group_url}`;

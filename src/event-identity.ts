@@ -23,6 +23,10 @@ export function getSourceIdentity(sourceUrl: string): SourceIdentity | null {
 export const sourceIdentityKey = (identity: SourceIdentity): string =>
   JSON.stringify([identity.provider, identity.id]);
 
+export const isCancelledMeetupStatus = (status: unknown): boolean =>
+  typeof status === "string" &&
+  /^(?:https?:\/\/schema\.org\/)?EventCancelled$/.test(status);
+
 /** Select only the requested Meetup occurrence, including JSON-LD @graph layouts. */
 export function selectMeetupEvent(
   objects: unknown[],
@@ -56,10 +60,16 @@ export function selectMeetupEvent(
   if (matches.length === 1) return matches[0];
   if (
     matches.length > 1 &&
-    matches.every((event) => event.startDate === matches[0].startDate)
+    matches.every((event) =>
+      event.startDate === matches[0].startDate &&
+      isCancelledMeetupStatus(event.eventStatus) ===
+        isCancelledMeetupStatus(matches[0].eventStatus)
+    )
   )
     return matches[0];
-  return candidates.length === 1 && identified.length === 0
+  // Anonymous metadata can supply display data, but not a deletion signal.
+  return candidates.length === 1 && identified.length === 0 &&
+    !isCancelledMeetupStatus(candidates[0].eventStatus)
     ? candidates[0]
     : null;
 }
